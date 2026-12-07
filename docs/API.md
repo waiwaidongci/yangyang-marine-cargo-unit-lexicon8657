@@ -11,5 +11,10 @@ POST 请求使用 application/json 和固定 Content-Length，最多 256 KiB。�
 `{"error":{"code":"…","message":"…"}}`。400 表示请求格式错误，404 表示路由或动作
 不存在，409 表示状态冲突，422 表示业务参数非法，503 表示暂时不可用。
 
+`interpret-cargo-quantity` 在未精确命中缩写时附加 `candidates`、`candidate_ids`、
+`candidate_note` 与 `candidate_omitted`，至多三个候选，精确命中仍排第一。
+`capture-declaration-query` 可用 `adopt` 采用候选；候选被晚到上限更新失效时返回
+`candidates_invalidated`、`changed_candidates` 与重算后的候选，已签认查询按原号回读原候选。
+
 只有明确声明可重放的动作才使用 Idempotency-Key。业务读取始终重新读取状态或权限。
 审计接口只返回动作、时间和输入摘要。

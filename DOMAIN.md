@@ -6,6 +6,18 @@
 
 在新数据库运行 `python3 -m service demo`。`fixtures/cargo-circular-41.json` 以模拟北码头通告提交首版。系统把 `２，５ ＭＴ` 解释为 2500 千克的净重，并隔离一条零因子。制单员期间可核对临时暂停通知，下午更新冷柜上限后该行显示超限，恢复已核定的版本时留存变更与会签记录。
 
+## 缩写候选
+
+`interpret-cargo-quantity` 未精确命中舱单缩写时，会返回至多三个可采用的候选（`candidates`、`candidate_ids`），并附取舍说明 `candidate_note` 与被排出的候选理由 `candidate_omitted`。排序规则：
+
+1. 精确命中（别名与所输缩写完全一致，但设备不同）仍排第一；
+2. 其后按已完成查询（`capture-declaration-query` 带 `adopt`，并经 `review-observation` 签认）的采用次数从高到低排列，别名与记录分别累计；
+3. 尚未被采用过的箱型保留一个名额，凑不满时以该箱型候选补足或替换末尾的非精确名额，说明中注明被替换的候选。
+
+三个名额不足时，候选按上述顺序截断并给出取舍说明。`capture-declaration-query` 的 `adopt` 必须取自当次返回的候选，重复提交原号回读原候选。
+
+某词条的箱型上限在查询之后才更新（晚到补正）时，该待签查询的候选若含此词条即告失效（`replay-observation` 返回 `candidates_invalidated` 与 `changed_candidates`），改为按当前有效证据重算候选；其他待签查询的候选与顺序不变。已签认的查询按原号回读签认时的候选，不受后续更新影响。
+
 ## 边界与退化
 
 - 小数符号必须与制单表指定的逗号或点一致。

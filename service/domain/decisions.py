@@ -3,7 +3,12 @@ import json
 
 from ..codec import encode, payload_hash
 from ..errors import ServiceError
-from . import journal, postings, semantics, withdrawals
+from . import candidates, journal, postings, semantics, withdrawals
+
+COLUMNS = {
+    'candidates': "TEXT NOT NULL DEFAULT '[]'", 'completed': 'INTEGER NOT NULL DEFAULT 0',
+    'adopted': 'TEXT', 'adopted_alias': 'TEXT', 'adopted_equipment': 'TEXT',
+}
 
 
 def setup(db):
@@ -12,6 +17,10 @@ def setup(db):
         signature TEXT NOT NULL, status TEXT NOT NULL, incident_sequence INTEGER NOT NULL,
         evidence_digests TEXT NOT NULL, entered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     ) WITHOUT ROWID''')
+    existing = {row['name'] for row in db.execute('PRAGMA table_info(observation)')}
+    for name, declaration in COLUMNS.items():
+        if name not in existing:
+            db.execute(f'ALTER TABLE observation ADD COLUMN {name} {declaration}')
     db.execute('''CREATE TABLE IF NOT EXISTS case_verdict(
         case_id TEXT NOT NULL REFERENCES observation(case_id), ordinal INTEGER NOT NULL,
         operator TEXT NOT NULL, verdict TEXT NOT NULL, note TEXT NOT NULL,
@@ -33,11 +42,16 @@ def live_search(db, data, version=None):
         reference = semantics.evaluate(full, prepared)
         if reference['outcome'] != result['outcome'] or reference['match_ids'] != result['match_ids']:
             result['outcome'] = 'evidence_withheld'
-    return {'version': current, 'incident_sequence': watermark, **result, 'withheld': held}
+    suggestion = candidates.suggest(db, prepared, current, watermark) if not seen else candidates.empty()
+    return {'version': current, 'incident_sequence': watermark, **result, 'withheld': held, **suggestion}
+
+
+CANDIDATE_KEYS = candidates.SUGGESTION_KEYS
 
 
 def sign(result):
-    observed = {key: value for key, value in result.items() if key not in ('version', 'incident_sequence')}
+    ignored = {'version', 'incident_sequence', *CANDIDATE_KEYS}
+    observed = {key: value for key, value in result.items() if key not in ignored}
     return payload_hash(observed)
 
 
@@ -50,20 +64,61 @@ def capture(db, data):
     query = data.get('query')
     if not isinstance(query, dict):
         raise ValueError('query must be a JSON object')
+    chosen = data.get('adopt')
+    if chosen is not None:
+        chosen = journal.identifier(chosen, 'adopt')
     observed = live_search(db, query)
     if observed['version'] == 0:
         raise ServiceError(409, 'unpublished', 'Publish an evidence packet before capturing a query')
-    old = db.execute('SELECT query,version,status,incident_sequence FROM observation WHERE case_id=?', (case_id,)).fetchone()
+    old = db.execute('SELECT * FROM observation WHERE case_id=?', (case_id,)).fetchone()
     if old:
         if json.loads(old['query']) != query:
             raise ServiceError(409, 'case_reused', 'Case identifier already binds another query')
+        pending = candidates.revalidate(db, old)
+        chosen = _readopt(db, old, pending, chosen)
         return {'case': case_id, 'version': old['version'], 'outcome': old['status'],
-                'incident_sequence': old['incident_sequence'], 'created': False}
-    db.execute('INSERT INTO observation(case_id,query,version,signature,status,incident_sequence,evidence_digests) VALUES(?,?,?,?,?,?,?)',
+                'incident_sequence': old['incident_sequence'], 'created': False,
+                'adopted': chosen, **pending}
+    adopted = None
+    if chosen is not None:
+        if chosen not in observed['candidate_ids']:
+            raise ServiceError(409, 'candidate_unavailable', 'The adopted candidate is not a current valid option')
+        adopted = next(item for item in observed['candidates'] if item['id'] == chosen)
+    db.execute('INSERT INTO observation(case_id,query,version,signature,status,incident_sequence,evidence_digests,'
+               'candidates,completed,adopted,adopted_alias,adopted_equipment) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                (case_id, encode(query), observed['version'], sign(observed), observed['outcome'],
-                observed['incident_sequence'], encode(fingerprint(observed))))
-    return {'case': case_id, 'version': observed['version'], 'outcome': observed['outcome'],
-            'incident_sequence': observed['incident_sequence'], 'created': True}
+                observed['incident_sequence'], encode(fingerprint(observed)), encode(observed['candidates']),
+                1 if adopted else 0, adopted['id'] if adopted else None,
+                adopted['alias'] if adopted else None, observed['equipment'] if adopted else None))
+    result = {'case': case_id, 'version': observed['version'], 'outcome': observed['outcome'],
+              'incident_sequence': observed['incident_sequence'], 'created': True,
+              'adopted': adopted['id'] if adopted else None}
+    return result | {key: observed[key] for key in candidates.SUGGESTION_KEYS}
+
+
+def _readopt(db, row, pending, chosen):
+    """Bind an adopted candidate to a case; a completed case never changes its record."""
+    if row['completed']:
+        if chosen is not None and chosen != row['adopted']:
+            raise ServiceError(409, 'case_reused', 'A completed case cannot adopt another candidate')
+        return row['adopted']
+    if chosen is not None and chosen not in pending['candidate_ids']:
+        raise ServiceError(409, 'candidate_unavailable', 'The adopted candidate is not a current valid option')
+    if chosen is None:
+        if row['adopted'] is not None and row['adopted'] not in pending['candidate_ids']:
+            db.execute('UPDATE observation SET adopted=NULL,adopted_alias=NULL,adopted_equipment=NULL WHERE case_id=?',
+                       (row['case_id'],))
+            return None
+        return row['adopted']
+    if row['adopted'] is not None and chosen == row['adopted'] and not pending['candidates_invalidated']:
+        return chosen
+    if row['adopted'] is not None and chosen != row['adopted'] and not pending['candidates_invalidated']:
+        raise ServiceError(409, 'case_reused', 'Case identifier already binds another candidate')
+    adopted = next(item for item in pending['candidates'] if item['id'] == chosen)
+    query = json.loads(row['query'])
+    db.execute('UPDATE observation SET adopted=?,adopted_alias=?,adopted_equipment=? WHERE case_id=?',
+               (adopted['id'], adopted['alias'], query['equipment'], row['case_id']))
+    return adopted['id']
 
 
 def load(db, data):
@@ -81,11 +136,13 @@ def replay(db, data):
     live = live_search(db, query)
     current = fingerprint(live)
     archived = live_search(db, query, old['version'])
+    revalidated = candidates.revalidate(db, old)
     return {'case': old['case_id'], 'original_outcome': old['status'], 'original_version': old['version'],
             'live_outcome': live['outcome'], 'live_version': live['version'], 'incident_sequence': live['incident_sequence'],
             'result_changed': old['signature'] != sign(live), 'original_release_view': archived,
             'new_matches': sorted(current.keys() - saved.keys()), 'removed_matches': sorted(saved.keys() - current.keys()),
-            'updated_matches': sorted(key for key in saved.keys() & current.keys() if saved[key] != current[key])}
+            'updated_matches': sorted(key for key in saved.keys() & current.keys() if saved[key] != current[key]),
+            'adopted': old['adopted'], **revalidated}
 
 
 def review(db, data):
@@ -104,10 +161,17 @@ def review(db, data):
         raise ServiceError(409, 'interpretation_unresolved', 'This result needs a disposition before confirmation')
     if verdict == 'hold_acknowledged' and live['outcome'] != 'evidence_withheld':
         raise ServiceError(409, 'no_hold', 'The active result has no applicable withdrawal')
+    pending = candidates.revalidate(db, observed)
+    if observed['adopted'] is not None and pending['candidates_invalidated']:
+        raise ServiceError(409, 'candidates_stale', 'The adopted candidate set was invalidated by a rule change')
+    if observed['adopted'] is not None and observed['adopted'] not in pending['candidate_ids']:
+        raise ServiceError(409, 'candidate_unavailable', 'The adopted candidate is no longer a valid option')
     order = db.execute('SELECT COALESCE(MAX(ordinal),0)+1 FROM case_verdict WHERE case_id=?', (observed['case_id'],)).fetchone()[0]
     db.execute('INSERT INTO case_verdict(case_id,ordinal,operator,verdict,note,checked_version,checked_incidents,checked_signature) VALUES(?,?,?,?,?,?,?,?)',
                (observed['case_id'], order, reviewer, verdict, note, expected, expected_incidents, sign(live)))
-    return {'case': observed['case_id'], 'ordinal': order, 'verdict': verdict, 'outcome': live['outcome']}
+    db.execute('UPDATE observation SET completed=1 WHERE case_id=?', (observed['case_id'],))
+    return {'case': observed['case_id'], 'ordinal': order, 'verdict': verdict, 'outcome': live['outcome'],
+            'adopted': observed['adopted'], **pending}
 
 
 def timeline(db, data):

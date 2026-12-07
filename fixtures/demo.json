@@ -89,6 +89,42 @@
     }
   },
   {
+    "action": "interpret-cargo-quantity",
+    "data": {
+      "quantity": "2.5 MTS",
+      "decimal_mark": ".",
+      "dimension": "weight",
+      "basis": "net",
+      "equipment": "reefer"
+    },
+    "expect": {
+      "outcome": "unit_unknown_for_cargo",
+      "match_ids": [],
+      "candidate_ids": [
+        "reefer-mass"
+      ]
+    }
+  },
+  {
+    "action": "capture-declaration-query",
+    "data": {
+      "case": "alias-query",
+      "query": {
+        "quantity": "2.5 MTS",
+        "decimal_mark": ".",
+        "dimension": "weight",
+        "basis": "net",
+        "equipment": "reefer"
+      },
+      "adopt": "reefer-mass"
+    },
+    "expect": {
+      "case": "alias-query",
+      "created": true,
+      "adopted": "reefer-mass"
+    }
+  },
+  {
     "action": "capture-declaration-query",
     "data": {
       "case": "front-desk-query",
